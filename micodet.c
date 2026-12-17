@@ -246,6 +246,9 @@ void editorUpdateRow(erow *row) {
 
     free(row->render);
     row->render = malloc(row->size + (tabs * (KILO_TAB_STOP - 1)) + 1);
+    if (row->render == NULL) {
+        die("malloc");
+    }
 
     int idx = 0;
     for (k = 0; k < row->size; k++) {
@@ -265,11 +268,18 @@ void editorUpdateRow(erow *row) {
 }
 
 void editorAppendRow(char *s, size_t len) {
-    E.row = realloc(E.row, sizeof(erow) * (E.numrows + 1));
+    erow *new_row = realloc(E.row, sizeof(erow) * (E.numrows + 1));
+    if (new_row == NULL) {
+        die("realloc");
+    }
+    E.row = new_row;
 
     int at = E.numrows;
     E.row[at].size = len;
     E.row[at].chars = malloc(len + 1);
+    if (E.row[at].chars == NULL) {
+        die("malloc");
+    }
     memcpy(E.row[at].chars, s, len);
     E.row[at].chars[len] = '\0';
     E.row[at].rsize = 0;
@@ -284,6 +294,9 @@ void editorAppendRow(char *s, size_t len) {
 void editorOpen(char *filename) {
     free(E.filename);
     E.filename = strdup(filename);
+    if (E.filename == NULL) {
+        die("strdup");
+    }
 
     FILE *fp = fopen(filename, "r");
     if (!fp) {
@@ -293,7 +306,6 @@ void editorOpen(char *filename) {
     char *line = NULL;
     size_t linecap = 0;
     ssize_t linelen;
-    linelen = getline(&line, &linecap, fp);
     while ((linelen = getline(&line, &linecap, fp)) != -1) {
         while (linelen > 0 && (line[linelen - 1] == '\n' || line[linelen - 1] == '\r')) {
             linelen--;
@@ -393,7 +405,9 @@ void editorDrawRows(struct abuf *ab) {
                 len = E.screencols;
             }
 
-            abAppend(ab, &E.row[filerow].render[E.coloff], len);
+            if (E.coloff < E.row[filerow].rsize) {
+                abAppend(ab, &E.row[filerow].render[E.coloff], len);
+            }
         }
 
         abAppend(ab, "\x1b[K", 3);
@@ -405,20 +419,21 @@ void editorDrawStatusBar(struct abuf *ab) {
     abAppend(ab, "\x1b[7m", 4);
     char status[80], rstatus[80];
     int len = snprintf(status, sizeof(status), "%.20s - %d lines", E.filename ? E.filename : "No Name", E.numrows);
-    int rlen = snprintf(rstatus, sizeof(rstatus), "%d%d", E.cy + 1, E.numrows);
+    int rlen = snprintf(rstatus, sizeof(rstatus), "%d/%d", E.cy + 1, E.numrows);
     if (len > E.screencols) {
         len = E.screencols;
     }
     abAppend(ab, status, len);
-    while (len < E.screencols) {
-        if (E.screencols - len == rlen) {
-            abAppend(ab, rstatus, rlen);
-            break;
-        }
-        else {
-            abAppend(ab, " ", 1);
-            len++;
-        }
+    if (rlen > E.screencols - len) {
+        rlen = E.screencols - len;
+    }
+    while (len < E.screencols - rlen) {
+        abAppend(ab, " ", 1);
+        len++;
+    }
+    if (rlen > 0) {
+        abAppend(ab, rstatus, rlen);
+        len += rlen;
     }
 
     abAppend(ab, "\x1b[m", 3);
@@ -577,6 +592,9 @@ void initEditor(void) {
         die("getWindowSize");
     }
     E.screenrows -= 2;
+    if (E.screenrows < 0) {
+        E.screenrows = 0;
+    }
 }
 
 int main(int argc, char *argv[]) {
