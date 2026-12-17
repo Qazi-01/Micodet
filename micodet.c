@@ -1,11 +1,16 @@
 /* Includes */
 
+#define _DEFAULT_SOURCE
+#define _BSD_SOURCE
+#define _GNU_SOURCE
+
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/types.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -29,10 +34,17 @@ enum editorKey {
 
 /* data */
 
+typedef struct erow {
+    int size;
+    char *chars;
+} erow;
+
 struct editorConfig {
     int cx, cy;
     int screenrows;
     int screencols;
+    int numrows;
+    erow row;
     struct termios orig_termios;
 };
 
@@ -61,7 +73,8 @@ void enableRawMode(void) {
     struct termios raw = E.orig_termios;
     raw.c_iflag &= ~(BRKINT | INPCK | ISTRIP | ICRNL | IXON);
     raw.c_oflag &= ~(OPOST);
-    raw.c_cflag |= ~(CS8);
+    raw.c_cflag &= ~(CSIZE | PARENB);
+    raw.c_cflag |= CS8;
     raw.c_lflag &= ~(ECHO | ICANON | IEXTEN | ISIG);
     raw.c_cc[VMIN] = 0;
     raw.c_cc[VTIME] = 1;
@@ -77,7 +90,7 @@ void disableRawMode(void) {
     }
 }
 
-char editorReadKey(void) {
+int editorReadKey(void) {
     int nread;
     char c;
     
@@ -87,20 +100,20 @@ char editorReadKey(void) {
         }
     }
 
-    if (c == "\x1b") {
+    if (c == '\x1b') {
         char seq[3];
 
         if (read(STDIN_FILENO, &seq[0], 1) != 1) {
-            return "\x1b";
+            return '\x1b';
         }
         if (read(STDIN_FILENO, &seq[1], 1) != 1) {
-            return "\x1b";
+            return '\x1b';
         }
 
         if (seq[0] == '[') {
             if (seq[1] >= '0' && seq[1] <= '9') {
                 if (read(STDIN_FILENO, &seq[2], 1) != 1) {
-                    return "\x1b";
+                    return '\x1b';
                 }
                 if (seq[2] == '~') {
                     switch (seq[1])
@@ -154,6 +167,7 @@ int getCursorPosition(int *rows, int *cols) {
         }
 
         if (buf[i] == 'R') {
+            i++;
             break;
         }
         
@@ -162,11 +176,13 @@ int getCursorPosition(int *rows, int *cols) {
 
     buf[i] = '\0';
 
-    if (buf[0] != '\x1b' || buf[i] != '[') {
+    if (i < 4 || buf[0] != '\x1b' || buf[1] != '[' || buf[i - 1] != 'R') {
         return -1;
     }
 
-    if (sscanf(&buf[2], "%d;%d", rows, cols) != 2) {
+    char terminator;
+    if (sscanf(&buf[2], "%d;%d%c", rows, cols, &terminator) != 3 ||
+        terminator != 'R' || *rows <= 0 || *cols <= 0) {
         return -1;
     }
 
@@ -176,7 +192,8 @@ int getCursorPosition(int *rows, int *cols) {
 int getWindowSize(int *rows, int *cols) {
     struct winsize ws;
 
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == -1 || ws.ws_col == 0) {
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == -1 ||
+        ws.ws_row == 0 || ws.ws_col == 0) {
         if (write(STDOUT_FILENO, "\x1b[999C\x1b[999B", 12) != 12) {
             return -1;
         }
@@ -188,6 +205,35 @@ int getWindowSize(int *rows, int *cols) {
         *rows = ws.ws_row;
         return 0;
     }
+}
+
+
+/* File IO */
+
+void editorOpen(char *filename) {
+    FILE *fp = fopen(filename, "r");
+    if (!fp) {
+        die("fopen");
+    }
+
+    char *line = NULL;
+    size_t linecap = 0;
+    ssize_t linelen;
+    linelen = getline(&line, &linecap, fp);
+    if (linelen != -1) {
+        while (linelen > 0 && (line[linelen - 1] == '\n' || line[linelen - 1] == '\r')) {
+            linelen--;
+        }
+
+        E.row.size = linelen;
+        E.row.chars = malloc(linelen + 1);
+        memcpy(E.row.chars, line, linelen);
+        E.row.chars[linelen] = '\0';
+        E.numrows = 1;
+    }
+
+    free(line);
+    fclose(fp);
 }
 
 
@@ -204,12 +250,12 @@ void abAppend(struct abuf *ab, const char *s, int len) {
     char *new = realloc(ab->b, ab->len + len);
 
     if (new == NULL) {
-        return;
+        die("realloc");
     }
 
     memcpy(&new[ab->len], s, len);
     ab->b = new;
-    ab->len = len;
+    ab->len += len;
 }
 
 void abFree(struct abuf *ab) {
@@ -220,29 +266,44 @@ void abFree(struct abuf *ab) {
 
 void editorDrawRows(struct abuf *ab) {
     for (int j = 0; j < E.screenrows; j++) {
-        if (j == E.screenrows / 3) {
-            char welcome[80];
-            int welcomelen = snprintf(welcome, sizeof(welcome), "Micodet editor -- version %s", MICODET_VERSION);
-            
-            if (welcomelen > E.screencols) {
-                welcomelen = E.screencols;
-            }
+        if (j >= E.numrows) {
+            if (E.numrows == 0 && j == E.screenrows / 3) {
+                char welcome[80];
+                int welcomelen = snprintf(welcome, sizeof(welcome), "Micodet editor -- version %s", MICODET_VERSION);
+                if (welcomelen < 0) {
+                    welcomelen = 0;
+                }
+                if (welcomelen >= (int)sizeof(welcome)) {
+                    welcomelen = sizeof(welcome) - 1;
+                }
+                if (welcomelen > E.screencols) {
+                    welcomelen = E.screencols;
+                }
         
-            int padding = (E.screencols - welcomelen) / 2;
-            if (padding) {
-                abAppend(ab, "~", 1);
-                padding--;
-            }
-            while (padding--) {
+                int padding = (E.screencols - welcomelen) / 2;
+                if (padding) {
+                    abAppend(ab, "~", 1);
+                    padding--;
+                }
+                while (padding--) {
+                    abAppend(ab, " ", 1);
+                }
                 abAppend(ab, welcome, welcomelen);
+            }
+            else {
+                abAppend(ab, "~", 1);
             }
         }
         else {
-            abAppend(ab, "~", 1);
+            int len = E.row.size;
+            if (len > E.screencols) {
+                len = E.screencols;
+            }
+
+            abAppend(ab, E.row.chars, len);
         }
 
         abAppend(ab, "\x1b[K", 3);
-
         if (j < E.screenrows - 1) {
             abAppend(ab, "\r\n", 2);
         }
@@ -311,16 +372,17 @@ void editorProcessKeyPress(void) {
             break;
 
         case END_KEY:
-            E.cy = E.screencols - 1;
+            E.cx = E.screencols - 1;
             break;
 
         case PAGE_UP:
-        case PAGE_DOWN:
+        case PAGE_DOWN: {
             int times = E.screenrows;
             while (times--) {
                 editorMoveCursor(c == PAGE_UP ? ARROW_UP : ARROW_DOWN);
             }
             break;
+        }
         
         case ARROW_UP:
         case ARROW_DOWN:
@@ -337,15 +399,19 @@ void editorProcessKeyPress(void) {
 void initEditor(void) {
     E.cx = 0;
     E.cy = 0;
+    E.numrows = 0;
 
     if (getWindowSize(&E.screenrows, &E.screencols) == -1) {
         die("getWindowSize");
     }
 }
 
-int main(void) {
+int main(int argc, char *argv[]) {
     enableRawMode();
     initEditor();
+    if (argc >= 2) {
+        editorOpen(argv[1]);
+    }
     
     while (1) {
         editorRefreshScreen();
